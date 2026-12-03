@@ -8,7 +8,6 @@ import org.luckypray.dexkit.query.FindField;
 import org.luckypray.dexkit.query.FindMethod;
 import org.luckypray.dexkit.query.matchers.ClassMatcher;
 import org.luckypray.dexkit.query.matchers.FieldMatcher;
-import org.luckypray.dexkit.query.matchers.FieldsMatcher;
 import org.luckypray.dexkit.query.matchers.MethodMatcher;
 import org.luckypray.dexkit.result.ClassData;
 import org.luckypray.dexkit.result.FieldData;
@@ -19,9 +18,9 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Properties;
-import java.util.HashSet;
 import java.util.Set;
 
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
@@ -56,7 +55,6 @@ public class DexKitHelper {
     public String VIEW_ENTRY_CLASS_NAME = "com.bilibili.app.gemini.ui.UIComponent$ViewEntry";
     public String UI_COMPONENT_B_CLASS_NAME = "com.bilibili.app.gemini.ui.UIComponent$b";
 
-
     public String HOME_CARD_ADAPTER_CLASS_NAME = "ct0.c";
 
     public String CARD_INFO_SETTING_METHOD_NAME = "m";
@@ -67,9 +65,8 @@ public class DexKitHelper {
 
     public String VIP_OPEN_MEMBERSHIP_PREDICT_SCORE_METHOD_NAME = "d";
 
-
     public String NATIVE_WEBVIEW_SUB_CLASS_NAME = "com.bilibili.app.comm.bh.NativeWebView$d";
-    //NetworkShowToastService
+    // NetworkShowToastService
     public String NETWORK_SHOW_TOAST_SERVICE_CLASS_NAME = "com.bilibili.ship.theseus.united.player.mediaplay.network.m";
 
     public String NETWORK_SHOW_TOAST_SERVICE_METHOD_NAME = "f";
@@ -78,10 +75,11 @@ public class DexKitHelper {
 
     public String IS_POP_UP_AD_VALID_METHOD_NAME = "K";
 
-    private static final String CACHE_SCHEMA = "8-progress-legacy-markers";
+    // 升级版本号以触发重新扫描（纳入大会员流失预测与远端画像接口）
+    private static final String CACHE_SCHEMA = "9-vip-contract-lost-trace";
     private final Set<String> resolvedFields = new HashSet<>();
 
-    //tag0
+    // tag0
     private static final String TAG = "dexkitHelper";
 
     // 开启测试模式，强制扫描并打印结果
@@ -101,7 +99,7 @@ public class DexKitHelper {
         }
 
         File cacheFile = new File(lpparam.appInfo.dataDir, "cache/dexkit_hook_cache.properties");
-        Log.d(TAG, "cache file directory: " + cacheFile.getPath().toString());
+        Log.d(TAG, "cache file directory: " + cacheFile.getPath());
         Properties cacheProps = new Properties();
         boolean needScan = true;
 
@@ -151,7 +149,7 @@ public class DexKitHelper {
                     REQUEST_INTERCEPTOR = cacheProps.getProperty("REQUEST_INTERCEPTOR", REQUEST_INTERCEPTOR);
                     IS_POP_UP_AD_VALID_METHOD_NAME = cacheProps.getProperty("IS_POP_UP_AD_VALID_METHOD_NAME", IS_POP_UP_AD_VALID_METHOD_NAME);
 
-                    //tag1
+                    // tag1
                     needScan = false;
                 }
             } catch (Exception e) {
@@ -165,9 +163,6 @@ public class DexKitHelper {
                     Log.d(TAG, "DexKit initialization failed!");
                     return;
                 }
-
-
-
 
                 scan("ProgressLegacyMarkers", () -> {
                     ClassData view = requireUnique("Progress.legacyView", bridge.findClass(FindClass.create()
@@ -217,6 +212,7 @@ public class DexKitHelper {
                     Log.d(TAG, "[ChronosResolve] engine=" + CHRONOS_ENGINE_CLASS_NAME
                             + ", package=" + CHRONOS_PACKAGE_CLASS_NAME + "#" + CHRONOS_CREATE_PACKAGE_METHOD_NAME);
                 });
+
                 scan("ChronosRpc", () -> {
                     List<MethodData> result = bridge.findMethod(FindMethod.create()
                             .matcher(MethodMatcher.create().usingStrings("DmsegLoader")));
@@ -304,7 +300,6 @@ public class DexKitHelper {
                     List<ClassData> mentionedResult = bridge.findClass(FindClass.create().matcher(mentionedMatcher));
                     logMatches("VideoMentioned.mentionedResult", mentionedResult);
 
-
                     if (!mentionedResult.isEmpty()) {
                         ClassData mentionedClassData = mentionedResult.get(0);
                         VIDEO_MENTIONED_COMPONENT_CLASS_NAME = mentionedClassData.getName();
@@ -361,7 +356,6 @@ public class DexKitHelper {
                     List<ClassData> splashClassResult = bridge.findClass(FindClass.create().matcher(splashMatcher));
                     logMatches("Splash.splashClassResult", splashClassResult);
 
-
                     if (!splashClassResult.isEmpty()) {
                         ClassData splashClassData = splashClassResult.get(0);
                         BASE_SPLASH_CLASS_NAME = splashClassData.getName();
@@ -403,8 +397,6 @@ public class DexKitHelper {
                         Log.d(TAG, "❌ 未匹配到 BaseSplash 类，退回使用硬编码默认值");
                     }
                 });
-
-
 
                 scan("HomeCard", () -> {
                     List<ClassData> homeCardAdapterClassDataList = bridge.findClass(FindClass.create()
@@ -471,21 +463,31 @@ public class DexKitHelper {
                     resolvedFields.add("VIP_OPEN_MEMBERSHIP_PREDICT_SCORE_METHOD_NAME");
                 });
 
-
-
                 scan("VipTraceTargets", () -> {
                     StringBuilder targets = new StringBuilder();
+                    // 1. 大会员开通预测（H5 JSB）
                     collectTraceTargets(bridge, targets, "com.bilibili.tensorflow.model.mem.VipOpenMembershipPredictTFClient", "VIP_METHOD", true);
+                    // 2. 番剧非会员开通预测（OGV）
                     collectTraceTargets(bridge, targets, "com.bilibili.tensorflow.model.mem.OgvOpenMembershipPredictTFClient", "OGV_METHOD", true);
-                    collectModelTraceTargets(bridge, targets);
+                    // 3. 大会员续费/签约流失预测（已开通大会员）
+                    collectTraceTargets(bridge, targets, "com.bilibili.tensorflow.model.OgvVipContractLostPredictTFClient", "LOST_METHOD", true);
+                    // 4. 模型文件加载器（开通模型 & 流失模型）
+                    collectModelTraceTargets(bridge, targets, "com.bilibili.tensorflow.model.mem", "MODEL_METHOD", 2);
+                    collectModelTraceTargets(bridge, targets, "com.bilibili.tensorflow.model", "LOST_MODEL_METHOD", 1);
+                    // 5. 本地行为事件映射加载器 & JSB 桥接
                     collectTraceTargets(bridge, targets, "com.bilibili.tensorflow.data.mem.TfOpenMemberReportEventLoader", "EVENT_METHOD", true);
                     collectTraceTargets(bridge, targets, "com.bilibili.tensorflow.jsb.TfLiteModelService", "JSB_METHOD", false);
-                    java.util.Set<String> configSites = new java.util.LinkedHashSet<>();
+                    // 6. 远端画像 API 包装类（包含 TfRemoteDataService 字段）
+                    collectRemoteApiTargets(bridge, targets);
+                    // 7. 本地播放时长写入入口（排除 launchWithWorker 启动刷屏方法）
+                    java.util.Set<String> reportSites = new java.util.LinkedHashSet<>();
                     for (MethodData method : bridge.findMethod(FindMethod.create().matcher(MethodMatcher.create()
                             .usingStrings("tf_ogv_report_open_membership_switch")))) {
-                        configSites.add(method.getClassName() + "#" + method.getMethodName() + "#CONFIG_SITE\n");
+                        if ("launchWithWorker".equals(method.getMethodName())) continue;
+                        reportSites.add(method.getClassName() + "#" + method.getMethodName() + "#LOCAL_EVENT_WRITE\n");
                     }
-                    for (String site : configSites) targets.append(site);
+                    for (String site : reportSites) targets.append(site);
+
                     VIP_TRACE_TARGETS = targets.toString();
                     if (!VIP_TRACE_TARGETS.isEmpty()) resolvedFields.add("VIP_TRACE_TARGETS");
                     Log.d(TAG, "[VipResolve] targets=" + VIP_TRACE_TARGETS.replace('\n', ';'));
@@ -584,7 +586,7 @@ public class DexKitHelper {
                             )
                     );
                     logMatches("PausedPage.pausedPageServiceClassDataList", pausedPageServiceClassDataList);
-                    if(pausedPageServiceClassDataList.isEmpty())Log.d(TAG,"pausedPageServiceClassDataList is empty");
+                    if (pausedPageServiceClassDataList.isEmpty()) Log.d(TAG, "pausedPageServiceClassDataList is empty");
                     else {
                         List<MethodData> isPopUpAdValidMethodDataList = bridge.findMethod(FindMethod.create()
                                 .searchInClass(pausedPageServiceClassDataList)
@@ -595,7 +597,7 @@ public class DexKitHelper {
                                 )
                         );
                         logMatches("PausedPage.isPopUpAdValidMethodDataList", isPopUpAdValidMethodDataList);
-                        if(isPopUpAdValidMethodDataList.isEmpty())Log.d(TAG,"isPopUpAdValidMethodDataList is empty");
+                        if (isPopUpAdValidMethodDataList.isEmpty()) Log.d(TAG, "isPopUpAdValidMethodDataList is empty");
                         else {
                             IS_POP_UP_AD_VALID_METHOD_NAME = requireUnique("PausedPage.isPopUpAdValidMethodDataList", isPopUpAdValidMethodDataList).getMethodName();
                             resolvedFields.add("IS_POP_UP_AD_VALID_METHOD_NAME");
@@ -642,7 +644,7 @@ public class DexKitHelper {
                 if (resolvedFields.contains("REQUEST_INTERCEPTOR")) cacheProps.setProperty("REQUEST_INTERCEPTOR", REQUEST_INTERCEPTOR);
                 if (resolvedFields.contains("IS_POP_UP_AD_VALID_METHOD_NAME")) cacheProps.setProperty("IS_POP_UP_AD_VALID_METHOD_NAME", IS_POP_UP_AD_VALID_METHOD_NAME);
 
-                //tag2
+                // tag2
                 cacheFile.getParentFile().mkdirs();
                 try (FileOutputStream fos = new FileOutputStream(cacheFile)) {
                     cacheProps.store(fos, "DexKit Obfuscation Cache for BiliBili");
@@ -664,25 +666,25 @@ public class DexKitHelper {
     }
 
     /**
-     * Resolve the model-file preparation singleton by structure, never by an obfuscated letter.
-     * Verified against 9.19.0: two File fields, String state, Mutex and two suspend methods.
-     * Keep the other trace targets available when this optional model target cannot be resolved.
+     * 按结构定位模型加载单例（严格限定在 exactPackage 本层包内，不跨子包误匹配）。
      */
-    private static void collectModelTraceTargets(DexKitBridge bridge, StringBuilder output) {
+    private static void collectModelTraceTargets(DexKitBridge bridge, StringBuilder output,
+                                                 String exactPackage, String stage, int minSuspendMethods) {
         try {
             List<ClassData> candidates = bridge.findClass(FindClass.create()
-                    .searchPackages("com.bilibili.tensorflow.model.mem")
+                    .searchPackages(exactPackage)
                     .matcher(ClassMatcher.create()
                             .addField(FieldMatcher.create().type("java.io.File"))
                             .addField(FieldMatcher.create().type("java.lang.String"))
-                            .addField(FieldMatcher.create().type("kotlinx.coroutines.sync.Mutex"))
                             .addMethod(MethodMatcher.create()
                                     .paramTypes("kotlin.coroutines.jvm.internal.ContinuationImpl")
                                     .returnType("java.lang.Object"))));
-            logMatches("VipModel.structure", candidates);
+            logMatches("VipModel." + stage, candidates);
             java.util.List<ClassData> verified = new java.util.ArrayList<>();
             for (ClassData candidate : candidates) {
                 String name = candidate.getName();
+                int lastDot = name.lastIndexOf('.');
+                if (lastDot < 0 || !name.substring(0, lastDot).equals(exactPackage)) continue;
                 List<FieldData> files = bridge.findField(FindField.create()
                         .matcher(FieldMatcher.create().declaredClass(name).type("java.io.File")));
                 List<FieldData> singleton = bridge.findField(FindField.create()
@@ -693,17 +695,36 @@ public class DexKitHelper {
                                 .paramTypes("kotlin.coroutines.jvm.internal.ContinuationImpl")
                                 .returnType("java.lang.Object")));
                 boolean accepted = files.size() >= 2 && !singleton.isEmpty()
-                        && suspendMethods.size() >= 2;
-                Log.d(TAG, "[VipResolve] model candidate=" + name + ", files=" + files.size()
+                        && suspendMethods.size() >= minSuspendMethods;
+                Log.d(TAG, "[VipResolve] model(" + stage + ") candidate=" + name + ", files=" + files.size()
                         + ", singletonFields=" + singleton.size() + ", suspendMethods="
                         + suspendMethods.size() + ", accepted=" + accepted);
                 if (accepted) verified.add(candidate);
             }
-            ClassData model = requireUnique("VipModel.verified", verified);
-            collectTraceTargets(bridge, output, model.getName(), "MODEL_METHOD", false);
-            Log.d(TAG, "[VipResolve] MODEL_METHOD resolved=" + model.getName());
+            ClassData model = requireUnique("VipModel." + stage, verified);
+            collectTraceTargets(bridge, output, model.getName(), stage, false);
+            Log.d(TAG, "[VipResolve] " + stage + " resolved=" + model.getName());
         } catch (Exception | LinkageError error) {
-            Log.d(TAG, "[VipResolve] MODEL_METHOD unresolved; other targets continue\n"
+            Log.d(TAG, "[VipResolve] " + stage + " unresolved; other targets continue\n"
+                    + Log.getStackTraceString(error));
+        }
+    }
+
+    /**
+     * 定位持有 TfRemoteDataService 静态字段的包装类（用于追踪远端画像拉取与解约概率上报）。
+     */
+    private static void collectRemoteApiTargets(DexKitBridge bridge, StringBuilder output) {
+        try {
+            List<ClassData> candidates = bridge.findClass(FindClass.create()
+                    .searchPackages("com.bilibili.tensorflow.data.api")
+                    .matcher(ClassMatcher.create()
+                            .addField(FieldMatcher.create().type("com.bilibili.tensorflow.data.api.TfRemoteDataService"))));
+            logMatches("VipRemoteApi.candidates", candidates);
+            for (ClassData candidate : candidates) {
+                collectTraceTargets(bridge, output, candidate.getName(), "REMOTE_API", false);
+            }
+        } catch (Exception | LinkageError error) {
+            Log.d(TAG, "[VipResolve] REMOTE_API unresolved; other targets continue\n"
                     + Log.getStackTraceString(error));
         }
     }

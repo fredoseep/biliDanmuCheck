@@ -1,6 +1,6 @@
 /* Consensus collector. File name retained for the existing resource loader; no popup UI. */
 function __djConsensus(rows,duration,tolerance,minVotes){
- const byTarget=rows.filter(r=>Number.isFinite(r.targetMs)&&r.targetMs>60000&&r.targetMs<duration&&r.targetMs>r.appearanceMs)
+ const byTarget=rows.filter(r=>globalThis.__danmuJumpIsVote(r,duration))
   .sort((a,b)=>a.targetMs-b.targetMs),groups=[],remaining=new Set(byTarget);
  while(remaining.size>=minVotes){
   const candidates=Array.from(remaining);let best=null,right=0;
@@ -32,7 +32,7 @@ const __dj={context:null,activity:null,store:new Map(),scan:null,lastTick:0,sequ
  bucket(key){let b=this.store.get(key);if(!b){b={rows:new Map(),signature:'',revision:0,publishedRevision:-1,publishedDuration:0,publishedScan:''};this.store.set(key,b);
   if(this.store.size>8)this.store.delete(this.store.keys().next().value);}return b;},
  add(args){if(!args||!Array.isArray(args.rows))return;const key=String(args.workId)+'/'+String(args.videoId),b=this.bucket(key);
-  for(const row of args.rows)if(row.targetMs>60000&&row.targetMs>row.appearanceMs){
+  for(const row of args.rows)if(globalThis.__danmuJumpIsVote(row)){
    b.rows.set(String(row.dmid||row.id)+'/'+row.targetMs,row);b.revision++;}
   if(key===this.key())this.publish();},
  clear(){this.scan=null;this.lastTick=0;for(const bucket of this.store.values()){bucket.signature='';bucket.publishedRevision=-1;}cron.log('[DanmuJumpMarkers]'+JSON.stringify({event:'clear'}));},
@@ -60,7 +60,7 @@ const __dj={context:null,activity:null,store:new Map(),scan:null,lastTick:0,sequ
    scannedSegments:this.scan&&this.scan.completed||0,totalSegments:this.scan&&this.scan.total||0}));
   cron.log('[DanmuJumpVote]'+JSON.stringify({event:'markers',batchId:batchId,workId:String(info.workId),videoId:String(info.videoId),points:points}));
   for(const group of groups)for(const row of group.voters)cron.log('[DanmuJumpVote]'+JSON.stringify({event:'vote',batchId:batchId,workId:String(info.workId),videoId:String(info.videoId),
-   consensusTargetMs:group.targetMs,id:row.id,dmid:row.dmid,text:row.text,sentAtSeconds:row.sentAtSeconds,appearanceMs:row.appearanceMs,targetMs:row.targetMs,format:row.format,explicit:row.explicit}));
+   consensusTargetMs:group.targetMs,id:row.id,dmid:row.dmid,text:row.text,sentAtSeconds:row.sentAtSeconds,appearanceMs:row.appearanceMs,targetMs:row.targetMs,format:row.format,explicit:row.explicit,voteSource:row.voteSource||'text-time',keyword:row.keyword||''}));
  }
 };
 __DJ_RPC.setMessageHandler('DanmuJump_AddCandidates',request=>{__dj.add(request.args);return new __DJ_RESPONSE({accepted:true});});

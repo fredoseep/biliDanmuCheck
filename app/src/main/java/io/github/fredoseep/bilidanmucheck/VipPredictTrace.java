@@ -1,4 +1,4 @@
-package io.github.fredoseep.bilidanmucheck;// 放入你的模块源码目录，并在这里添加你自己的 package 声明。
+package io.github.fredoseep.bilidanmucheck;
 
 import android.app.AndroidAppHelper;
 import android.app.Application;
@@ -14,12 +14,16 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Member;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -30,22 +34,32 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 
-
+/**
+ * 端侧用户画像与会员意愿/流失预测被动追踪器（仅记录日志，不主动发起或修改预测）。
+ * 覆盖三条链路：
+ * 1. 大会员流失预测：OgvVipContractLostPredictTFClient（已开通大会员 -> 计算解约概率并上报）
+ * 2. 番剧开通预测：OgvOpenMembershipPredictTFClient（非大会员 -> 计算开通意愿并上报）
+ * 3. 网页大会员预测：VipOpenMembershipPredictTFClient（H5 JSB globalVip.mobilePredict -> 返回分档暗号）
+ */
 public final class VipPredictTrace {
     private static final String TAG = "VipPredictTrace";
     private static final String VIP = "com.bilibili.tensorflow.model.mem.VipOpenMembershipPredictTFClient";
     private static final String OGV = "com.bilibili.tensorflow.model.mem.OgvOpenMembershipPredictTFClient";
+    private static final String LOST = "com.bilibili.tensorflow.model.OgvVipContractLostPredictTFClient";
     private static final String EXTRA = "VipPredictTrace.state";
     private static final long MAX_FILE_BYTES = 8L * 1024 * 1024;
+
     private static final AtomicLong IDS = new AtomicLong();
-    private static final AtomicLong LINES = new AtomicLong();
     private static final AtomicLong DROPPED = new AtomicLong();
+    private static final AtomicBoolean HEADER_WRITTEN = new AtomicBoolean(false);
+    private static final AtomicBoolean RETROFIT_PROXY_HOOKED = new AtomicBoolean(false);
     private static final ThreadLocal<Trace> CURRENT = new ThreadLocal<>();
     private static final Map<Object, Trace> LINKS = Collections.synchronizedMap(new WeakHashMap<Object, Trace>());
     private static final Map<Object, Map<String, Trace>> CALLBACKS = new WeakHashMap<>();
@@ -54,9 +68,11 @@ public final class VipPredictTrace {
     private static final Set<ClassLoader> LOADERS = Collections.newSetFromMap(new WeakHashMap<ClassLoader, Boolean>());
     private static final ArrayDeque<String> EARLY = new ArrayDeque<>();
     private static final Object FILE_LOCK = new Object();
+
     private static volatile File logFile;
     private static volatile String processName = "unknown";
     private static volatile boolean attachHooked;
+
     private static final ThreadPoolExecutor WRITER = new ThreadPoolExecutor(
             1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(2048),
             runnable -> {
@@ -72,40 +88,49 @@ public final class VipPredictTrace {
             if (!LOADERS.add(classLoader)) return;
         }
         installContext();
-        event(null, "INSTALL_BEGIN", "loader=" + classLoader + " model=" + Build.MODEL
-                + " Android=" + Build.VERSION.RELEASE + " SDK=" + Build.VERSION.SDK_INT);
+        logcatOnly("安装追踪器 loader=" + classLoader.getClass().getSimpleName()
+                + " model=" + Build.MODEL + " Android=" + Build.VERSION.RELEASE);
 
+        // 1. JSB 网页入口
         watch(classLoader, "com.bilibili.common.webview.js.JsbDynamicHandler", "invokeNative", "JSB_DISPATCH");
         watch(classLoader, "com.bilibili.tensorflow.jsb.TfLiteModelService", "execute", "JSB_EXECUTE");
         hookServiceConstructors(classLoader);
-        installResolvedTargets(classLoader, helper);
-        // Public entry names are kept; obfuscated implementation letters are never guessed.
-        watch(classLoader, "com.bilibili.tflite.TFLite", "prepare", "TF_SO_PREPARE");
-        watch(classLoader, "kntr.base.utils.foundation.RomUtils", "isHuaweiRom", "ROM_HUAWEI");
-        watch(classLoader, "kntr.base.utils.foundation.RomUtils", "isHonorRom", "ROM_HONOR");
-        watch(classLoader, "kntr.base.utils.foundation.RomUtils", "isHarmony", "ROM_HARMONY");
 
+        // 2. DexKit 解析到的业务目标（VIP / OGV / LOST / 模型加载 / 本地写入 / 远端API）
+        installResolvedTargets(classLoader, helper);
+
+        // 3. TFLite 原生推理入口（仅在活跃追踪链路中记录输入向量与输出概率）
+        hookTFLiteInterpreter(classLoader);
+
+        // 4. 埋点上报（Neurons.trackT / Neurons.report，仅过滤三条预测链路的事件）
+        hookNeuronsTelemetry(classLoader);
+
+        // 5. 业务日志与错误（KLog.i / KLog.e，仅过滤预测相关 tag）
+        hookBusinessLogs(classLoader);
+
+        // 6. SuspendLambda 协程体追踪（invokeSuspend）
         String[] coroutines = {
+                LOST + "$startContractLostPredict$1",
+                LOST + "$collectLogDataAndPredict$2$1$1",
+                OGV + "$startOpenMembershipPredict$1",
                 VIP + "$startOpenMembershipPredict$2",
-                VIP + "$requestVipDataAndPredict$2",
-                VIP + "$prepareModelAndPredict$remoteVipData$1",
-                VIP + "$prepareModelAndPredict$tfByteBuffer$1",
-                VIP + "$prepareModelAndPredict$1",
-                VIP + "$requestVipDataAndPredict$1",
-                VIP + "$processLastDaysUserFeatureLocalData$1",
-                VIP + "$processUserFeatureLocalDataByTime$1",
-                VIP + "$getOgvOpenMembershipEventCountByTimeAndEventId$1",
-                "com.bilibili.tensorflow.jsb.TfLiteModelService$execute$1",
-                "com.bilibili.common.webview.js.JsbDynamicHandler$invokeNative$1"
+                VIP + "$prepareModelAndPredict$remoteVipData$1"
         };
-        for (String name : coroutines) hookCoroutine(classLoader, name);
-        hookBusinessErrors(classLoader);
-        event(null, "INSTALL_END", "请检查 HOOK_OK / HOOK_MISSING / HOOK_FAIL；本类不主动发起预测");
+        for (String name : coroutines) hookCoroutine(classLoader, name, "invokeSuspend");
+
+        // 7. FlowCollector 协程接收器追踪（emit，用于跨 StateFlow.collect 保持 Trace 上下文）
+        String[] flowCollectors = {
+                LOST + "$collectLogDataAndPredict$2$1",
+                OGV + "$requestVipDataAndPredict$2"
+        };
+        for (String name : flowCollectors) hookCoroutine(classLoader, name, "emit");
+
+        logcatOnly("追踪器安装完成（仅记录有效画像/预测事件，空启动不写日志文件）");
     }
 
     private static void installResolvedTargets(ClassLoader loader, DexKitHelper helper) {
-        if (helper == null || helper.VIP_TRACE_TARGETS.isEmpty()) {
-            event(null, "HOOK_MISSING", "DexKit VIP_TRACE_TARGETS is empty; check [VipResolve]");
+        if (helper == null || helper.VIP_TRACE_TARGETS == null || helper.VIP_TRACE_TARGETS.isEmpty()) {
+            logFile(null, "安装告警", "DexKit VIP_TRACE_TARGETS 为空，请检查缓存或重新扫描");
             return;
         }
         Set<Method> installed = new HashSet<>();
@@ -113,37 +138,83 @@ public final class VipPredictTrace {
             String[] parts = target.split("#", 3);
             if (parts.length != 3) continue;
             try {
-                Class<?> type = XposedHelpers.findClass(parts[0], loader);
+                // 使用 Class.forName(..., false, loader) 避免在宿主初始化前提前触发 <clinit>
+                Class<?> type = Class.forName(parts[0], false, loader);
                 for (Method method : type.getDeclaredMethods()) {
                     if (!method.getName().equals(parts[1]) || method.isBridge() || method.isSynthetic()
-                            || java.lang.reflect.Modifier.isAbstract(method.getModifiers())
+                            || Modifier.isAbstract(method.getModifiers())
                             || !installed.add(method)) continue;
-                    String stage = parts[2] + ":" + method.getName();
-                    Class<?>[] parameters = method.getParameterTypes();
-                    if ((parts[2].equals("VIP_METHOD") || parts[2].equals("OGV_METHOD"))
-                            && parameters.length == 2 && List.class.isAssignableFrom(parameters[0])
-                            && ByteBuffer.class.isAssignableFrom(parameters[1])) {
-                        stage = parts[2].startsWith("VIP") ? "VIP_INFERENCE" : "OGV_INFERENCE";
-                    } else if (parts[2].equals("JSB_METHOD") && method.getName().equals("execute")
-                            && parameters.length >= 2) {
-                        // Already installed by the stable JSB execute entry above.
-                        continue;
-                    }
+
+                    String stage = classifyMethodStage(parts[2], method);
+                    if (stage == null) continue;
+
                     XposedBridge.hookMethod(method, observer(stage));
-                    event(null, "HOOK_OK", stage + " " + method);
+                    logcatOnly("HOOK_OK " + stage + " -> " + method);
                 }
             } catch (Throwable error) {
-                event(null, "HOOK_FAIL", target + " " + Log.getStackTraceString(error));
+                logFile(null, "Hook失败", target + " " + error.getClass().getSimpleName() + ": " + error.getMessage());
             }
         }
-        event(null, "DEXKIT_TARGETS", "installed=" + installed.size());
+        logcatOnly("DexKit 目标安装数=" + installed.size());
+    }
+
+    /**
+     * 将混淆方法签名直接映射为可读语义阶段，跳过无意义的重复入口。
+     */
+    private static String classifyMethodStage(String group, Method method) {
+        Class<?>[] params = method.getParameterTypes();
+        String name = method.getName();
+
+        if ("JSB_METHOD".equals(group) && "execute".equals(name) && params.length >= 2) {
+            return null; // 已由稳定入口 JSB_EXECUTE Hook
+        }
+        if ("VIP_METHOD".equals(group)) {
+            if (params.length == 2 && List.class.isAssignableFrom(params[0]) && ByteBuffer.class.isAssignableFrom(params[1])) {
+                return "VIP_INFERENCE";
+            }
+            if (params.length == 1 && params[0].getName().endsWith("TfRemoteData")) {
+                return "VIP_REMOTE_PARSE";
+            }
+            return "VIP_METHOD:" + name;
+        }
+        if ("OGV_METHOD".equals(group)) {
+            if (params.length == 2 && List.class.isAssignableFrom(params[0]) && ByteBuffer.class.isAssignableFrom(params[1])) {
+                return "OGV_INFERENCE";
+            }
+            if (params.length == 1 && params[0].getName().endsWith("TfRemoteData")) {
+                return "OGV_REMOTE_PARSE";
+            }
+            if (params.length == 4 && params[0] == long.class && params[1] == long.class && params[2] == String.class) {
+                return "OGV_LOCAL_QUERY";
+            }
+            if (params.length == 0 && method.getReturnType() == void.class) {
+                return "OGV_ENTRY";
+            }
+            if (params.length == 0 && method.getReturnType() == boolean.class) {
+                return "OGV_GATE";
+            }
+            return "OGV_METHOD:" + name;
+        }
+        if ("LOST_METHOD".equals(group)) {
+            if (params.length == 2 && params[1].getName().endsWith("TfRemoteData")) {
+                return "LOST_REMOTE_PARSE";
+            }
+            if (params.length == 0 && method.getReturnType() == void.class) {
+                return "LOST_ENTRY";
+            }
+            return "LOST_METHOD:" + name;
+        }
+        if ("LOCAL_EVENT_WRITE".equals(group)) {
+            return "LOCAL_EVENT_WRITE";
+        }
+        return group + ":" + name;
     }
 
     private static final class Trace {
         final long id = IDS.incrementAndGet();
         final long started = SystemClock.elapsedRealtime();
-        final String source;
-        Trace(String source) { this.source = source; }
+        final String label;
+        Trace(String label) { this.label = label; }
     }
 
     private static final class State {
@@ -155,45 +226,65 @@ public final class VipPredictTrace {
 
     private static void watch(ClassLoader loader, String cls, String name, String stage) {
         try {
-            Class<?> c = XposedHelpers.findClass(cls, loader);
+            Class<?> c = Class.forName(cls, false, loader);
             Set<XC_MethodHook.Unhook> hooks = XposedBridge.hookAllMethods(c, name, observer(stage));
-            event(null, hooks.isEmpty() ? "HOOK_MISSING" : "HOOK_OK", cls + "#" + name + " count=" + hooks.size());
+            logcatOnly((hooks.isEmpty() ? "HOOK_MISSING " : "HOOK_OK ") + cls + "#" + name + " count=" + hooks.size());
         } catch (Throwable e) {
-            event(null, "HOOK_FAIL", cls + "#" + name + " " + e);
+            logFile(null, "Hook失败", cls + "#" + name + " " + e);
         }
     }
 
     private static XC_MethodHook observer(final String stage) {
         return new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam p) {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
                 Trace previous = CURRENT.get();
                 try {
                     Trace t = findTrace(p);
+
+                    // 1. 过滤不相关调用，仅在对应业务链路起点创建新 Trace
                     if ("JSB_DISPATCH".equals(stage)) {
                         if (p.args.length < 1 || !"globalVip.mobilePredict".equals(p.args[0])) return;
-                        t = new Trace(stage);
-                    } else if ("JSB_EXECUTE".equals(stage) || "VIP_ENTRY".equals(stage)
-                            || "VIP_INFERENCE".equals(stage) || "OGV_START".equals(stage)
-                            || "OGV_INFERENCE".equals(stage) || stage.startsWith("VIP_METHOD:")
-                            || stage.startsWith("OGV_METHOD:") || stage.startsWith("CONFIG_SITE:")) {
-                        if (t == null) t = new Trace(stage);
-                    } else if ("CONFIG".equals(stage)) {
-                        if (p.args.length == 0 || !isConfigKey(p.args[0])) return;
-                    } else if (t == null && !"TF_SO_PREPARE".equals(stage) && !"TF_SO_FILE".equals(stage)) {
-                        return; // 全局方法仅在本追踪上下文记录，防止无关日志刷屏。
+                        t = new Trace("网页大会员预测");
+                    } else if ("JSB_EXECUTE".equals(stage)) {
+                        boolean resume = p.args.length >= 2 && p.args[0] == null && p.args[1] == null;
+                        if (resume) return; // 跳过协程恢复空调用
+                        if (t == null) t = new Trace("网页大会员预测");
+                    } else if ("LOST_ENTRY".equals(stage) || stage.startsWith("LOST_METHOD:") || "LOST_REMOTE_PARSE".equals(stage)
+                            || "CO:OgvVipContractLostPredictTFClient$collectLogDataAndPredict$2$1".equals(stage)
+                            || "CO:OgvVipContractLostPredictTFClient$collectLogDataAndPredict$2$1$1".equals(stage)) {
+                        if (t == null) t = new Trace("大会员流失预测");
+                    } else if ("OGV_ENTRY".equals(stage) || "OGV_GATE".equals(stage) || "OGV_INFERENCE".equals(stage)
+                            || "OGV_REMOTE_PARSE".equals(stage) || "OGV_LOCAL_QUERY".equals(stage) || stage.startsWith("OGV_METHOD:")
+                            || "CO:OgvOpenMembershipPredictTFClient$requestVipDataAndPredict$2".equals(stage)) {
+                        if (t == null) t = new Trace("番剧开通预测");
+                    } else if ("VIP_INFERENCE".equals(stage) || "VIP_REMOTE_PARSE".equals(stage) || stage.startsWith("VIP_METHOD:")) {
+                        if (t == null) t = new Trace("网页大会员预测");
+                    } else if ("LOCAL_EVENT_WRITE".equals(stage)) {
+                        if (t == null) t = new Trace("本地行为采集");
+                    } else if (stage.startsWith("REMOTE_API:")) {
+                        if (t == null) t = new Trace("大会员画像接口");
+                        // 懒挂载 Retrofit 代理：此时宿主已安全完成 com.bilibili.tensorflow.data.api.a 的静态初始化
+                        hookRetrofitServiceLazily(p.method.getDeclaringClass());
+                    } else if (t == null) {
+                        return;
                     }
+
                     State state = new State(t, previous);
                     p.setObjectExtra(EXTRA, state);
                     setCurrent(t);
                     linkContinuationArgs(p.args, t);
-                    String input;
-                    if ("JSB_EXECUTE".equals(stage)) {
+
+                    // 2. 跳过协程恢复噪声（label < 0），保留有意义的参数记录
+                    if (isCoroutineResumeArgs(p.args)) return;
+
+                    if ("JSB_DISPATCH".equals(stage)) {
+                        logFile(t, "网页JSB触发", "方法=globalVip.mobilePredict 参数=" + value(p.args));
+                    } else if ("JSB_EXECUTE".equals(stage)) {
                         Object bridge = findBridge(p.thisObject);
                         hookCallbackClass(bridge);
                         String callback = String.valueOf(p.args[1]);
-                        // 协程生成类恢复时会调用 execute(null, null, this)，不是新网页请求。
-                        boolean resume = p.args[0] == null && p.args[1] == null;
-                        if (!resume && p.args[1] != null) {
+                        if (p.args[1] != null) {
                             synchronized (CALLBACKS) {
                                 Map<String, Trace> m = CALLBACKS.get(bridge);
                                 if (m == null) { m = new HashMap<>(); CALLBACKS.put(bridge, m); }
@@ -201,56 +292,90 @@ public final class VipPredictTrace {
                                 m.put(callback, t);
                             }
                         }
-                        input = "resume=" + resume + " data=" + value(p.args[0]) + " callbackId=" + callback
-                                + " bridge=" + identity(bridge) + " continuation=" + continuationInfo(p.args);
-                        if (!resume) capturePage(bridge, t);
-                    } else if (stage.endsWith("INFERENCE")) {
+                        logFile(t, "执行网页预测", "callbackId=" + callback + " 入参=" + value(p.args[0]));
+                        capturePage(bridge, t);
+                    } else if ("LOST_ENTRY".equals(stage)) {
+                        logFile(t, "入口触发", "开始检查大会员续费/流失预测条件 (OgvVipContractLostPredictTFClient)");
+                    } else if ("OGV_ENTRY".equals(stage)) {
+                        logFile(t, "入口触发", "开始检查番剧开通预测条件 (OgvOpenMembershipPredictTFClient)");
+                    } else if ("LOCAL_EVENT_WRITE".equals(stage)) {
+                        if (p.args.length >= 2 && p.args[0] instanceof Number && p.args[1] instanceof Number) {
+                            int epStatus = ((Number) p.args[0]).intValue();
+                            long duration = ((Number) p.args[1]).longValue();
+                            String kind = epStatus >= 6 ? "付费/大会员剧集(同时记入pay_play_time)" : "普通剧集";
+                            logFile(t, "记录番剧时长", "状态码=" + epStatus + "[" + kind + "] 时长=" + duration);
+                        } else {
+                            logFile(t, "记录本地行为", "参数=" + value(p.args));
+                        }
+                    } else if ("LOST_REMOTE_PARSE".equals(stage) || "OGV_REMOTE_PARSE".equals(stage) || "VIP_REMOTE_PARSE".equals(stage)) {
+                        Object remote = "LOST_REMOTE_PARSE".equals(stage) && p.args.length > 1 ? p.args[1] : p.args[0];
+                        logFile(t, "收到远端画像", "TfRemoteData=" + value(remote));
+                    } else if ("OGV_INFERENCE".equals(stage) || "VIP_INFERENCE".equals(stage)) {
                         ByteBuffer b = p.args.length > 1 && p.args[1] instanceof ByteBuffer ? (ByteBuffer) p.args[1] : null;
-                        input = "features=" + value(p.args[0]) + " count="
-                                + (p.args[0] instanceof List ? ((List<?>) p.args[0]).size() : "?")
-                                + " modelBufferCapacity=" + (b == null ? "?" : b.capacity());
-                    } else if ("VIP_REMOTE_FEATURES".equals(stage)) {
-                        input = "remote=" + value(p.args[0]);
-                    } else if ("CONFIG".equals(stage) || "FEATURE_BUCKET".equals(stage)
-                            || "VIP_EVENT_SUM".equals(stage) || "VIP_LOCAL_WINDOW".equals(stage)
-                            || "JSB_DISPATCH".equals(stage)) {
-                        input = "args=" + value(p.args);
-                    } else if (stage.startsWith("CO:")) {
-                        input = "instance=" + identity(p.thisObject) + " label=" + field(p.thisObject, "label");
-                    } else {
-                        input = "args=" + value(p.args) + " continuation=" + continuationInfo(p.args);
-                    }
-                    event(t, stage + " ENTER", input);
-                    if ("VIP_ENTRY".equals(stage) || stage.endsWith("INFERENCE")) {
-                        event(t, stage + " STACK", Log.getStackTraceString(new Throwable("调用栈")));
+                        int count = p.args[0] instanceof List ? ((List<?>) p.args[0]).size() : -1;
+                        logFile(t, "模型推理开始", "特征维数=" + count
+                                + " 模型大小=" + (b == null ? "?" : (b.capacity() / 1024) + "KB")
+                                + " 特征向量=" + value(p.args[0]));
+                    } else if ("CO:OgvVipContractLostPredictTFClient$collectLogDataAndPredict$2$1$1".equals(stage)) {
+                        Object list = field(p.thisObject, "$vipRemoteDataList");
+                        Object orderType = field(p.thisObject, "$orderType");
+                        if (list instanceof List) {
+                            logFile(t, "流失模型推理开始", "orderType=" + orderType
+                                    + " 特征维数=" + ((List<?>) list).size()
+                                    + " 特征向量=" + value(list));
+                        }
                     }
                 } catch (Throwable e) {
-                    event(previous, "TRACE_ERROR", stage + " before " + e);
+                    logFile(previous, "追踪异常", stage + " before: " + e);
                 }
             }
 
-            @Override protected void afterHookedMethod(MethodHookParam p) {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
                 State s = (State) p.getObjectExtra(EXTRA);
                 if (s == null) return;
                 try {
-                    String result = p.hasThrowable() ? "THROW " + Log.getStackTraceString(p.getThrowable()) : value(p.getResult());
-                    event(s.trace, stage + " EXIT", "callMs=" + (SystemClock.elapsedRealtime() - s.started)
-                            + " result=" + result);
-                    if ("MODEL_PREPARE".equals(stage) || "TRANSFORM_PREPARE".equals(stage)) {
+                    long costMs = SystemClock.elapsedRealtime() - s.started;
+                    Object res = p.getResult();
+                    if (p.hasThrowable()) {
+                        logFile(s.trace, "执行异常", stage + " 耗时=" + costMs + "ms 异常=" + p.getThrowable());
+                        return;
+                    }
+                    // 跳过协程挂起中间返回值，避免刷屏
+                    if (isCoroutineSuspended(res)) return;
+
+                    if ("OGV_GATE".equals(stage)) {
+                        boolean pass = Boolean.TRUE.equals(res);
+                        logFile(s.trace, "环境门禁", "结果=" + (pass ? "通过" : "拦截(开关关闭或设备受限)"));
+                    } else if ("OGV_LOCAL_QUERY".equals(stage)) {
+                        if (p.args.length >= 3 && p.args[2] != null) {
+                            long startMs = ((Number) p.args[0]).longValue();
+                            long endMs = ((Number) p.args[1]).longValue();
+                            String eventId = String.valueOf(p.args[2]);
+                            logFile(s.trace, "查询本地行为", "事件=" + eventId
+                                    + " 窗口=" + formatShortTime(startMs) + "~" + formatShortTime(endMs)
+                                    + " 累计值=" + res);
+                        }
+                    } else if ("LOST_REMOTE_PARSE".equals(stage) || "OGV_REMOTE_PARSE".equals(stage) || "VIP_REMOTE_PARSE".equals(stage)) {
+                        int dim = res instanceof List ? ((List<?>) res).size() : -1;
+                        logFile(s.trace, "远端特征编码完成", "维数=" + dim + " 编码结果=" + value(res));
+                    } else if ("OGV_INFERENCE".equals(stage) || "VIP_INFERENCE".equals(stage)) {
+                        logFile(s.trace, "模型推理结果", "预测概率=" + res + " 耗时=" + costMs + "ms");
+                    } else if (stage.startsWith("MODEL_METHOD:") || stage.startsWith("LOST_MODEL_METHOD:")) {
                         Class<?> c = p.method.getDeclaringClass();
-                        event(s.trace, "MODEL_STATE", "model=" + fileInfo(field(c, "c"))
-                                + " csv=" + fileInfo(field(c, "d")) + " version=" + value(field(c, "e"))
-                                + " transformer=" + identity(field(c, "f")));
-                    } else if ("EVENT_MAP_PREPARE".equals(stage)) {
-                        Class<?> c = p.method.getDeclaringClass();
-                        event(s.trace, "EVENT_MAP_STATE", "file=" + fileInfo(field(c, "c"))
-                                + " map=" + value(field(c, "e")));
-                    } else if ("TF_SO_PREPARE".equals(stage)) {
-                        Object flow = call(p.thisObject, "getTfSoStateReadyFlow");
-                        event(s.trace, "TF_SO_READY", "value=" + value(call(flow, "getValue")));
+                        Object modelFile = findFirstFileField(c);
+                        Object ver = field(c, "e");
+                        if (modelFile != null) {
+                            logFile(s.trace, "模型文件就绪", "版本=" + value(ver) + " 文件=" + fileInfo(modelFile));
+                        }
+                    } else if ("CO:OgvOpenMembershipPredictTFClient$startOpenMembershipPredict$1".equals(stage)) {
+                        Object running = field(p.method.getDeclaringClass().getClassLoader(), OGV, "f");
+                        if (Boolean.FALSE.equals(running)) {
+                            logFile(s.trace, "流程提前结束", "未进入推理（通常因当前已是有效大会员或开关未满足）");
+                        }
                     }
                 } catch (Throwable e) {
-                    event(s.trace, "TRACE_ERROR", stage + " after " + e);
+                    logFile(s.trace, "追踪异常", stage + " after: " + e);
                 } finally {
                     setCurrent(s.previous);
                 }
@@ -258,11 +383,139 @@ public final class VipPredictTrace {
         };
     }
 
-    private static void hookCoroutine(ClassLoader loader, String name) {
+    /**
+     * Hook TFLite Interpreter.run(Object, Object)，在活跃的 VIP/OGV/LOST 追踪上下文中捕获最终输入与输出概率。
+     */
+    private static void hookTFLiteInterpreter(ClassLoader loader) {
         try {
-            Class<?> c = XposedHelpers.findClass(name, loader);
+            Class<?> interpreterClass = Class.forName("org.tensorflow.lite.Interpreter", false, loader);
+            XposedBridge.hookAllMethods(interpreterClass, "run", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    Trace t = CURRENT.get();
+                    if (t == null) return;
+                    p.setObjectExtra(EXTRA, SystemClock.elapsedRealtime());
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    Trace t = CURRENT.get();
+                    Object startedObj = p.getObjectExtra(EXTRA);
+                    if (t == null || !(startedObj instanceof Long)) return;
+                    long costMs = SystemClock.elapsedRealtime() - (Long) startedObj;
+                    if (p.hasThrowable()) {
+                        logFile(t, "TFLite推理异常", "耗时=" + costMs + "ms 异常=" + p.getThrowable());
+                        return;
+                    }
+                    String score = extractOutputScore(p.args.length > 1 ? p.args[1] : null);
+                    String inputDesc = describeInputTensor(p.args.length > 0 ? p.args[0] : null);
+                    logFile(t, "TFLite推理完成", "输出概率=" + score + " 耗时=" + costMs + "ms 输入=" + inputDesc);
+                }
+            });
+            logcatOnly("HOOK_OK Interpreter#run");
+        } catch (Throwable e) {
+            logcatOnly("HOOK_SKIP Interpreter#run: " + e);
+        }
+    }
+
+    /**
+     * 懒加载 Hook TfRemoteDataService 对应的 Retrofit 代理（仅在宿主已调用 REMOTE_API 后触发，
+     * 避免在 Application 初始化前读取静态字段导致 ExceptionInInitializerError）。
+     */
+    private static void hookRetrofitServiceLazily(Class<?> holderClass) {
+        if (!RETROFIT_PROXY_HOOKED.compareAndSet(false, true)) return;
+        try {
+            for (Field f : holderClass.getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers())) continue;
+                if (!"com.bilibili.tensorflow.data.api.TfRemoteDataService".equals(f.getType().getName())) continue;
+                f.setAccessible(true);
+                Object service = f.get(null);
+                if (service == null || !Proxy.isProxyClass(service.getClass())) continue;
+                InvocationHandler handler = Proxy.getInvocationHandler(service);
+                if (handler == null) continue;
+                Method invokeMethod = handler.getClass().getMethod("invoke", Object.class, Method.class, Object[].class);
+                synchronized (DYNAMIC_HOOKS) {
+                    if (!DYNAMIC_HOOKS.add(invokeMethod)) return;
+                    XposedBridge.hookMethod(invokeMethod, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
+                            try {
+                                if (p.args.length < 3 || !(p.args[1] instanceof Method)) return;
+                                Method m = (Method) p.args[1];
+                                String mName = m.getName();
+                                if (!"updateVipLossProbability".equals(mName) && !"getTfVipInfo".equals(mName)) return;
+                                Object[] callArgs = p.args[2] instanceof Object[] ? (Object[]) p.args[2] : null;
+                                Trace t = CURRENT.get();
+                                if (t == null) t = new Trace("大会员画像接口");
+                                if ("updateVipLossProbability".equals(mName)) {
+                                    Object probs = (callArgs != null && callArgs.length > 0) ? callArgs[0] : "null";
+                                    logFile(t, "上报解约概率", "POST x/vip/user/unsign_probability/hand probs=" + value(probs));
+                                } else {
+                                    Object mid = (callArgs != null && callArgs.length > 0) ? callArgs[0] : "null";
+                                    logFile(t, "请求远端画像", "GET /pgc/vipinfo/get mid=" + value(mid));
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                }
+                logcatOnly("HOOK_OK Retrofit Proxy (lazy) -> " + handler.getClass().getName());
+                return;
+            }
+            RETROFIT_PROXY_HOOKED.set(false);
+        } catch (Throwable e) {
+            RETROFIT_PROXY_HOOKED.set(false);
+            logcatOnly("HOOK_SKIP Retrofit Proxy (lazy): " + e);
+        }
+    }
+
+    /**
+     * Hook Neurons 埋点，仅捕获三条预测链路相关的上报事件。
+     */
+    private static void hookNeuronsTelemetry(ClassLoader loader) {
+        try {
+            Class<?> neurons = Class.forName("com.bilibili.lib.neuron.api.Neurons", false, loader);
+            XC_MethodHook hook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        String eventId = null;
+                        Object payload = null;
+                        if (p.args != null) {
+                            for (Object arg : p.args) {
+                                if (arg instanceof String && isPredictTelemetryEvent((String) arg)) {
+                                    eventId = (String) arg;
+                                } else if (arg instanceof Map) {
+                                    payload = arg;
+                                }
+                            }
+                        }
+                        if (eventId != null) {
+                            Trace t = CURRENT.get();
+                            logFile(t, "埋点上报", "事件=" + eventId + " 数据=" + value(payload));
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            };
+            XposedBridge.hookAllMethods(neurons, "trackT", hook);
+            XposedBridge.hookAllMethods(neurons, "report", hook);
+            logcatOnly("HOOK_OK Neurons telemetry");
+        } catch (Throwable e) {
+            logcatOnly("HOOK_SKIP Neurons: " + e);
+        }
+    }
+
+    private static boolean isPredictTelemetryEvent(String eventId) {
+        return "ogv.contract_lose.predict".equals(eventId)
+                || "ogv.open_membership.predict".equals(eventId)
+                || "vip.user_save.forecast.other".equals(eventId);
+    }
+
+    private static void hookCoroutine(ClassLoader loader, String name, String methodName) {
+        try {
+            Class<?> c = Class.forName(name, false, loader);
             XposedBridge.hookAllConstructors(c, new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
                     try {
                         Trace t = findTrace(p);
                         if (t != null) LINKS.put(p.thisObject, t);
@@ -270,22 +523,24 @@ public final class VipPredictTrace {
                 }
             });
             String shortName = name.substring(name.lastIndexOf('.') + 1);
-            Set<XC_MethodHook.Unhook> hooks = XposedBridge.hookAllMethods(c, "invokeSuspend", observer("CO:" + shortName));
-            event(null, hooks.isEmpty() ? "HOOK_MISSING" : "HOOK_OK", name + "#invokeSuspend count=" + hooks.size());
-        } catch (Throwable e) { event(null, "HOOK_FAIL", name + " " + e); }
+            Set<XC_MethodHook.Unhook> hooks = XposedBridge.hookAllMethods(c, methodName, observer("CO:" + shortName));
+            logcatOnly((hooks.isEmpty() ? "HOOK_MISSING " : "HOOK_OK ") + name + "#" + methodName);
+        } catch (Throwable e) {
+            logcatOnly("HOOK_SKIP coroutine " + name + ": " + e);
+        }
     }
 
     private static Object findBridge(Object service) {
         if (service == null) return null;
         for (Class<?> type = service.getClass(); type != null && type != Object.class; type = type.getSuperclass()) {
             for (Field candidate : type.getDeclaredFields()) {
-                if (java.lang.reflect.Modifier.isStatic(candidate.getModifiers()) || candidate.getType().isPrimitive()) continue;
+                if (Modifier.isStatic(candidate.getModifiers()) || candidate.getType().isPrimitive()) continue;
                 try {
                     candidate.setAccessible(true);
                     Object value = candidate.get(service);
                     if (value == null) continue;
                     for (Method method : value.getClass().getMethods()) {
-                        if (method.getName().equals("callbackToJs") && method.getParameterTypes().length == 1
+                        if ("callbackToJs".equals(method.getName()) && method.getParameterTypes().length == 1
                                 && method.getParameterTypes()[0] == Object[].class) return value;
                     }
                 } catch (Throwable ignored) {}
@@ -296,30 +551,32 @@ public final class VipPredictTrace {
 
     private static void hookServiceConstructors(ClassLoader loader) {
         try {
-            Class<?> c = XposedHelpers.findClass("com.bilibili.tensorflow.jsb.TfLiteModelService", loader);
+            Class<?> c = Class.forName("com.bilibili.tensorflow.jsb.TfLiteModelService", false, loader);
             XposedBridge.hookAllConstructors(c, new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
                     try {
-                        Object bridge = findBridge(p.thisObject);
-                        hookCallbackClass(bridge);
-                        event(CURRENT.get(), "JSB_SERVICE_CREATED", "bridge=" + identity(bridge));
-                    } catch (Throwable e) { event(CURRENT.get(), "TRACE_ERROR", "service constructor " + e); }
+                        hookCallbackClass(findBridge(p.thisObject));
+                    } catch (Throwable ignored) {}
                 }
             });
-        } catch (Throwable e) { event(null, "HOOK_FAIL", "TfLiteModelService constructor " + e); }
+        } catch (Throwable e) {
+            logcatOnly("HOOK_SKIP TfLiteModelService constructor: " + e);
+        }
     }
 
     private static void hookCallbackClass(Object bridge) {
         if (bridge == null) return;
         for (Class<?> c = bridge.getClass(); c != null; c = c.getSuperclass()) {
             for (Method m : c.getDeclaredMethods()) {
-                if (!m.getName().equals("callbackToJs") || m.getParameterTypes().length != 1
+                if (!"callbackToJs".equals(m.getName()) || m.getParameterTypes().length != 1
                         || m.getParameterTypes()[0] != Object[].class) continue;
                 synchronized (DYNAMIC_HOOKS) {
                     if (!DYNAMIC_HOOKS.add(m)) continue;
                     try {
                         XposedBridge.hookMethod(m, new XC_MethodHook() {
-                            @Override protected void beforeHookedMethod(MethodHookParam p) {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam p) {
                                 try {
                                     Object[] args = (Object[]) p.args[0];
                                     if (args == null || args.length == 0) return;
@@ -328,25 +585,44 @@ public final class VipPredictTrace {
                                         Map<String, Trace> map = CALLBACKS.get(p.thisObject);
                                         if (map != null) t = map.remove(String.valueOf(args[0]));
                                     }
-                                    if (t != null) event(t, "JSB_CALLBACK", "args=" + value(args));
-                                } catch (Throwable e) { event(CURRENT.get(), "TRACE_ERROR", "callback " + e); }
+                                    if (t != null) {
+                                        String raw = value(args);
+                                        String hint = decodeVipCodeHint(raw);
+                                        logFile(t, "回传网页结果", "args=" + raw + (hint.isEmpty() ? "" : " " + hint));
+                                    }
+                                } catch (Throwable ignored) {}
                             }
                         });
-                        event(null, "HOOK_OK", m.toString());
                     } catch (Throwable e) {
                         DYNAMIC_HOOKS.remove(m);
-                        event(null, "HOOK_FAIL", m + " " + e);
                     }
                 }
             }
         }
     }
 
-    private static void hookBusinessErrors(ClassLoader loader) {
+    private static String decodeVipCodeHint(String raw) {
+        if (raw == null) return "";
+        if (raw.contains("\"bb\"")) return "(分档含义: 概率 0.0~0.1)";
+        if (raw.contains("\"cc\"")) return "(分档含义: 概率 0.1~0.2)";
+        if (raw.contains("\"ee\"")) return "(分档含义: 概率 0.2~0.3)";
+        if (raw.contains("\"ff\"")) return "(分档含义: 概率 0.3~0.4)";
+        if (raw.contains("\"aa\"")) return "(分档含义: 概率 0.4~0.5)";
+        if (raw.contains("\"hh\"")) return "(分档含义: 概率 0.5~0.6)";
+        if (raw.contains("\"ss\"")) return "(分档含义: 概率 0.6~0.7)";
+        if (raw.contains("\"zz\"")) return "(分档含义: 概率 0.7~0.8)";
+        if (raw.contains("\"nn\"")) return "(分档含义: 概率 0.8~0.9)";
+        if (raw.contains("\"mm\"")) return "(分档含义: 概率 >=0.9)";
+        if (raw.contains("\"00\"")) return "(分档含义: 预测失败/超时)";
+        return "";
+    }
+
+    private static void hookBusinessLogs(ClassLoader loader) {
         try {
-            Class<?> c = XposedHelpers.findClass("kntr.base.log.KLog_androidKt", loader);
+            Class<?> c = Class.forName("kntr.base.log.KLog_androidKt", false, loader);
             XposedBridge.hookAllMethods(c, "getKLog", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
                     try {
                         Object logger = p.getResult();
                         if (logger == null) return;
@@ -355,26 +631,28 @@ public final class VipPredictTrace {
                         }
                         for (Class<?> k = logger.getClass(); k != null; k = k.getSuperclass()) {
                             for (Method m : k.getDeclaredMethods()) {
-                                if (!m.getName().equals("e") || m.getParameterTypes().length < 2
+                                String mn = m.getName();
+                                if ((!"e".equals(mn) && !"i".equals(mn))
+                                        || m.getParameterTypes().length < 2
                                         || m.getParameterTypes()[0] != String.class) continue;
                                 synchronized (DYNAMIC_HOOKS) {
                                     if (!DYNAMIC_HOOKS.add(m)) continue;
+                                    final boolean isError = "e".equals(mn);
                                     try {
                                         XposedBridge.hookMethod(m, new XC_MethodHook() {
-                                            @Override protected void beforeHookedMethod(MethodHookParam q) {
+                                            @Override
+                                            protected void beforeHookedMethod(MethodHookParam q) {
                                                 try {
                                                     String tag = String.valueOf(q.args[0]);
-                                                    if (tag.contains("VipOpenMembershipPredictTFClient")
-                                                            || tag.contains("TFOpenMEModelLoader")
-                                                            || tag.contains("TfOpenMemberReportEventLoader")) {
-                                                        event(CURRENT.get(), "BUSINESS_ERROR", value(q.args));
+                                                    if (isPredictLogTag(tag)) {
+                                                        logFile(CURRENT.get(), isError ? "业务报错" : "业务日志",
+                                                                "[" + tag + "] " + value(q.args[1]));
                                                     }
                                                 } catch (Throwable ignored) {}
                                             }
                                         });
                                     } catch (Throwable e) {
                                         DYNAMIC_HOOKS.remove(m);
-                                        event(null, "HOOK_FAIL", "business error " + m + " " + e);
                                     }
                                 }
                             }
@@ -382,8 +660,18 @@ public final class VipPredictTrace {
                     } catch (Throwable ignored) {}
                 }
             });
-            event(null, "HOOK_OK", "KLog error observer");
-        } catch (Throwable e) { event(null, "HOOK_FAIL", "KLog error observer " + e); }
+        } catch (Throwable e) {
+            logcatOnly("HOOK_SKIP KLog: " + e);
+        }
+    }
+
+    private static boolean isPredictLogTag(String tag) {
+        return tag.contains("OgvVipContractLostPredict")
+                || tag.contains("OgvOpenMembershipPredictTFClient")
+                || tag.contains("VipOpenMembershipPredictTFClient")
+                || tag.contains("TfOpenMembershipLogDataCollectorAndReporter")
+                || tag.contains("TFOpenMEModelLoader")
+                || tag.contains("TfOpenMemberReportEventLoader");
     }
 
     private static void capturePage(final Object bridge, final Trace trace) {
@@ -392,13 +680,66 @@ public final class VipPredictTrace {
                 try {
                     Object web = call(bridge, "getJsbWeb");
                     Object host = call(bridge, "getHostContext");
-                    event(trace, "PAGE", "url=" + value(call(web, "getUrl"))
-                            + " originalUrl=" + value(call(web, "getOriginalUrl"))
-                            + " host=" + (host == null ? "null" : host.getClass().getName())
-                            + " web=" + identity(web));
-                } catch (Throwable e) { event(trace, "PAGE_ERROR", String.valueOf(e)); }
+                    logFile(trace, "触发页面", "url=" + value(call(web, "getUrl"))
+                            + " host=" + (host == null ? "null" : host.getClass().getSimpleName()));
+                } catch (Throwable ignored) {}
             });
-        } catch (Throwable e) { event(trace, "PAGE_ERROR", String.valueOf(e)); }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String extractOutputScore(Object output) {
+        try {
+            if (output instanceof float[][]) {
+                float[][] arr = (float[][]) output;
+                if (arr.length > 0 && arr[0] != null && arr[0].length > 0) {
+                    return String.format(Locale.US, "%.6f", arr[0][0]);
+                }
+            }
+            return value(output);
+        } catch (Throwable e) {
+            return "<parse-err>";
+        }
+    }
+
+    private static String describeInputTensor(Object input) {
+        try {
+            if (input instanceof int[][]) {
+                int[][] a = (int[][]) input;
+                if (a.length > 0 && a[0] != null) {
+                    return "int[1][" + a[0].length + "]=" + value(a[0]);
+                }
+            } else if (input instanceof float[][][]) {
+                float[][][] a = (float[][][]) input;
+                if (a.length > 0 && a[0] != null) {
+                    StringBuilder sb = new StringBuilder("float[1][").append(a[0].length).append("][1]=[");
+                    for (int i = 0; i < a[0].length; i++) {
+                        if (i > 0) sb.append(", ");
+                        float v = (a[0][i] != null && a[0][i].length > 0) ? a[0][i][0] : 0f;
+                        if (v == (int) v) sb.append((int) v); else sb.append(v);
+                    }
+                    return sb.append(']').toString();
+                }
+            }
+            return value(input);
+        } catch (Throwable e) {
+            return "<tensor-err>";
+        }
+    }
+
+    private static boolean isCoroutineSuspended(Object res) {
+        return res != null && "COROUTINE_SUSPENDED".equals(String.valueOf(res));
+    }
+
+    private static boolean isCoroutineResumeArgs(Object[] args) {
+        if (args == null) return false;
+        for (int i = args.length - 1; i >= 0; --i) {
+            Object o = args[i];
+            if (o != null && isContinuation(o.getClass())) {
+                Object label = field(o, "label");
+                if (label instanceof Number && ((Number) label).intValue() < 0) return true;
+            }
+        }
+        return false;
     }
 
     private static Trace findTrace(XC_MethodHook.MethodHookParam p) {
@@ -424,7 +765,6 @@ public final class VipPredictTrace {
 
     private static void linkContinuationArgs(Object[] args, Trace t) {
         if (t == null || args == null) return;
-        // 不关联第一个参数中的单例 client、模型或普通输入对象，避免不同请求串号。
         for (Object arg : args) {
             if (arg != null && isContinuation(arg.getClass())) LINKS.put(arg, t);
         }
@@ -437,22 +777,16 @@ public final class VipPredictTrace {
         return isContinuation(c.getSuperclass());
     }
 
-    private static String continuationInfo(Object[] args) {
-        if (args != null) for (int i = args.length - 1; i >= 0; --i) {
-            Object o = args[i];
-            if (o != null && isContinuation(o.getClass())) return identity(o) + " label=" + field(o, "label");
-        }
-        return "none";
-    }
-
-    private static boolean isConfigKey(Object key) {
-        return "tf_ogv_open_membership_switch".equals(key)
-                || "tf_ogv_open_membership_huawei_switch_off".equals(key)
-                || "tf_ogv_report_open_membership_switch".equals(key);
-    }
-
     private static void setCurrent(Trace trace) {
         if (trace == null) CURRENT.remove(); else CURRENT.set(trace);
+    }
+
+    private static Object field(ClassLoader loader, String className, String fieldName) {
+        try {
+            return field(Class.forName(className, false, loader), fieldName);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static Object field(Object object, String name) {
@@ -469,20 +803,34 @@ public final class VipPredictTrace {
         return null;
     }
 
+    private static Object findFirstFileField(Class<?> c) {
+        for (Field f : c.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers()) && f.getType() == File.class) {
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(null);
+                    if (v != null) return v;
+                } catch (Throwable ignored) {}
+            }
+        }
+        return null;
+    }
+
     private static Object call(Object object, String name) {
         if (object == null) return null;
         try { return XposedHelpers.callMethod(object, name); }
-        catch (Throwable e) { return "<" + name + " unavailable: " + e.getClass().getSimpleName() + ">"; }
+        catch (Throwable e) { return "<" + name + " unavailable>"; }
     }
 
     private static String fileInfo(Object object) {
         if (!(object instanceof File)) return value(object);
         File f = (File) object;
-        return f.getAbsolutePath() + " exists=" + f.exists() + " bytes=" + f.length();
+        return f.getName() + " (" + (f.exists() ? (f.length() / 1024) + "KB" : "不存在") + ")";
     }
 
-    private static String identity(Object o) {
-        return o == null ? "null" : o.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(o));
+    private static String formatShortTime(long ms) {
+        if (ms <= 0) return String.valueOf(ms);
+        return new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date(ms));
     }
 
     private static String value(Object o) {
@@ -494,12 +842,12 @@ public final class VipPredictTrace {
                 for (int i = 0; i < Array.getLength(o); i++) {
                     if (i > 0) b.append(", ");
                     b.append(value(Array.get(o, i)));
-                    if (b.length() > 65536) { b.append("...<truncated>"); break; }
+                    if (b.length() > 16384) { b.append("...<truncated>"); break; }
                 }
                 return b.append(']').toString();
             }
             String s = String.valueOf(o);
-            return s.length() <= 65536 ? s : s.substring(0, 65536) + "...<truncated>";
+            return s.length() <= 16384 ? s : s.substring(0, 16384) + "...<truncated>";
         } catch (Throwable e) { return "<format-error " + e + ">"; }
     }
 
@@ -514,12 +862,15 @@ public final class VipPredictTrace {
         }
         try {
             XposedHelpers.findAndHookMethod(Application.class, "attach", Context.class, new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam p) {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
                     try { initFile((Context) p.args[0]); }
                     catch (Throwable e) { Log.d(TAG, "FILE_INIT_FAIL " + e); }
                 }
             });
-        } catch (Throwable e) { event(null, "HOOK_FAIL", "Application.attach " + e); }
+        } catch (Throwable e) {
+            logcatOnly("Application.attach hook fail: " + e);
+        }
     }
 
     private static void initFile(Context context) {
@@ -528,31 +879,47 @@ public final class VipPredictTrace {
             try {
                 processName = AndroidAppHelper.currentProcessName();
                 if (processName == null) processName = context.getPackageName();
-                File dir = new File(context.getFilesDir(), "vip_predict_trace");
-                if (!dir.isDirectory() && !dir.mkdirs()) throw new IllegalStateException("mkdir failed: " + dir);
+                // 优先写入外部应用专属目录：/storage/emulated/0/Android/data/<pkg>/files/vip_predict_trace/
+                // 无需申请存储权限，非 Root 用户也可通过文件管理器 / ADB / MTP 读取；不可用时自动回退内部目录
+                File baseDir = context.getExternalFilesDir(null);
+                if (baseDir == null) {
+                    baseDir = context.getFilesDir();
+                }
+                File dir = new File(baseDir, "vip_predict_trace");
+                if (!dir.isDirectory() && !dir.mkdirs()) {
+                    File fallback = new File(context.getFilesDir(), "vip_predict_trace");
+                    if (!fallback.isDirectory() && !fallback.mkdirs()) {
+                        throw new IllegalStateException("mkdir failed: " + dir + " & " + fallback);
+                    }
+                    dir = fallback;
+                }
                 logFile = new File(dir, processName.replaceAll("[^a-zA-Z0-9._-]", "_") + ".log");
             } catch (Throwable e) { Log.d(TAG, "FILE_INIT_FAIL " + e); return; }
         }
-        event(null, "FILE_READY", "path=" + logFile.getAbsolutePath() + " package=" + context.getPackageName());
+        logcatOnly("日志文件就绪 path=" + logFile.getAbsolutePath());
     }
 
-    private static void event(Trace trace, String stage, String content) {
+    private static void logcatOnly(String msg) {
+        Log.d(TAG, msg);
+    }
+
+    /**
+     * 输出高可读性业务日志（同时写入 Logcat 与本地 .log 文件）。
+     * 仅在当前进程首次产生有效业务事件时懒写入一行进程分隔头，彻底消除空启动刷屏。
+     */
+    private static void logFile(Trace trace, String action, String detail) {
         try {
-            long seq = LINES.incrementAndGet();
-            String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US).format(new java.util.Date());
-            String prefix = stamp + " seq=" + seq + " pid=" + Process.myPid() + " tid=" + Process.myTid()
-                    + " thread=" + Thread.currentThread().getName() + " trace=" + (trace == null ? "-" : trace.id)
-                    + (trace == null ? "" : " ageMs=" + (SystemClock.elapsedRealtime() - trace.started) + " source=" + trace.source)
-                    + " [" + stage + "] ";
-            String line = prefix + content.replace("\r", "\\r").replace("\n", "\\n");
-            // Logcat 单条长度有限；每段保留完整前缀。文件中仍为一条完整记录。
+            String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
+            String traceTag = trace == null ? "[全局]" : "[#" + trace.id + " " + trace.label + "]";
+            String line = stamp + " " + traceTag + " [" + action + "] "
+                    + detail.replace("\r", "\\r").replace("\n", "\\n");
             for (int i = 0; i < line.length(); i += 1800) {
-                Log.d(TAG, (i == 0 ? "" : "seq=" + seq + " continuation ")
-                        + line.substring(i, Math.min(i + 1800, line.length())));
+                Log.d(TAG, line.substring(i, Math.min(i + 1800, line.length())));
             }
-            // 安装成功提示仅输出 Logcat，不进入文件队列或启动缓存。
-            if (!"HOOK_OK".equals(stage)) WRITER.execute(() -> append(line));
-        } catch (Throwable e) { Log.d(TAG, "TRACE_LOG_FAIL " + e); }
+            WRITER.execute(() -> append(line));
+        } catch (Throwable e) {
+            Log.d(TAG, "TRACE_LOG_FAIL " + e);
+        }
     }
 
     private static void append(String line) {
@@ -569,12 +936,19 @@ public final class VipPredictTrace {
                     if (!logFile.renameTo(old)) throw new IllegalStateException("rotate failed: " + logFile);
                 }
                 try (FileOutputStream out = new FileOutputStream(logFile, true)) {
+                    if (HEADER_WRITTEN.compareAndSet(false, true)) {
+                        String header = "\n=== 进程 " + processName + " (pid=" + Process.myPid()
+                                + ", " + Build.MODEL + " Android " + Build.VERSION.RELEASE + ") ===\n";
+                        out.write(header.getBytes("UTF-8"));
+                    }
                     while (!EARLY.isEmpty()) out.write((EARLY.removeFirst() + "\n").getBytes("UTF-8"));
                     long dropped = DROPPED.getAndSet(0);
-                    if (dropped > 0) out.write(("TRACE_DROPPED count=" + dropped + "\n").getBytes("UTF-8"));
+                    if (dropped > 0) out.write(("[日志队列丢弃] count=" + dropped + "\n").getBytes("UTF-8"));
                     out.write((line + "\n").getBytes("UTF-8"));
                 }
-            } catch (Throwable e) { Log.d(TAG, "FILE_WRITE_FAIL " + e); }
+            } catch (Throwable e) {
+                Log.d(TAG, "FILE_WRITE_FAIL " + e);
+            }
         }
     }
 }

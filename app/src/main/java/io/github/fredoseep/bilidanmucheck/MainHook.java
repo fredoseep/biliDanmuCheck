@@ -105,6 +105,7 @@ public class MainHook implements IXposedHookLoadPackage {
             log("获取宿主版本号失败，将默认执行 descCopyFix: " + t.getMessage());
         }
 
+
         try{
             BiliAdSniper.hook(lpparam.classLoader);
         } catch (Exception e) {
@@ -170,6 +171,16 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Exception e) {
             Log.e(TAG,"Error15  : "+e.getMessage());
         }
+        try{
+            VipPredictTrace.hook(lpparam.classLoader, helper);
+        } catch (Exception e) {
+            Log.e(TAG,"Error17  : "+e.getMessage());
+        }
+        try {
+            VipPredictHook.hook(lpparam.classLoader);
+        } catch (Exception e) {
+            Log.e(TAG,"Error 18: "+e.getMessage());
+        }
 
         if(BuildConfig.DEBUG) {
             try{
@@ -177,11 +188,7 @@ public class MainHook implements IXposedHookLoadPackage {
             } catch (Exception e) {
                 Log.e(TAG,"Error16  : "+e.getMessage());
             }
-            try{
-                VipPredictTrace.hook(lpparam.classLoader, helper);
-            } catch (Exception e) {
-                Log.e(TAG,"Error17  : "+e.getMessage());
-            }
+
         }
 //        VipJsonTestHook.hook(lpparam.classLoader);
 //        EffectiveVipTesting.hook(lpparam.classLoader);

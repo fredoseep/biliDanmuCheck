@@ -51,3 +51,21 @@ globalThis.__danmuJumpParseTimes=function(input){
  return found.slice(0,12);
     
 };
+
+/* Time-hint text and return/thanks messages share the same validation in main and worker. */
+globalThis.__danmuJumpVoteCandidates=function(input,appearance){
+ const text=String(input||''),found=globalThis.__danmuJumpParseTimes(text).map(value=>
+  Object.assign({},value,{voteSource:'text-time',keyword:''}));
+ const keyword=['欢迎回来','感谢'].find(value=>text.includes(value));
+ if(keyword&&Number.isFinite(appearance)&&appearance>60000)
+  found.push({targetMs:appearance,format:'appearance-keyword',explicit:false,voteSource:'appearance-keyword',keyword:keyword});
+ return found;
+};
+globalThis.__danmuJumpIsVote=function(row,duration){
+ const appearance=row.appearanceMs,target=row.targetMs;
+ if(!Number.isFinite(appearance)||appearance<0||!Number.isFinite(target)||target<=60000)return false;
+ if(duration!==undefined&&(!Number.isFinite(duration)||target>=duration))return false;
+ if(row.voteSource==='appearance-keyword')return target===appearance&&
+  (String(row.text||'').includes('欢迎回来')||String(row.text||'').includes('感谢'));
+ return target>appearance;
+};

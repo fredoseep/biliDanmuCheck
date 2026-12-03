@@ -18,9 +18,9 @@ function __djStartScan(owner){
     const reply=Sn.DmSegMobileReply.fromBinary(__DJ_DATA.cronDataToUint8Array(data)),selected=[];
     for(const row of reply.elems||[]){const text=String(row.content||''),appearance=Number(row.progress);
      if(!Number.isFinite(appearance)||appearance<0)continue;
-     for(const parsed of globalThis.__danmuJumpParseTimes(text))if(parsed.targetMs>60000&&parsed.targetMs>appearance&&parsed.targetMs<duration)
+     for(const parsed of globalThis.__danmuJumpVoteCandidates(text,appearance))if(globalThis.__danmuJumpIsVote(Object.assign({text:text,appearanceMs:appearance},parsed),duration))
       selected.push({id:String(row.idStr||row.id||'')+'@'+appearance,dmid:String(row.idStr||row.id||''),text:text,
-       sentAtSeconds:Number(row.ctime)||null,appearanceMs:appearance,targetMs:parsed.targetMs,explicit:parsed.explicit,format:parsed.format});
+       sentAtSeconds:Number(row.ctime)||null,appearanceMs:appearance,targetMs:parsed.targetMs,explicit:parsed.explicit,format:parsed.format,voteSource:parsed.voteSource,keyword:parsed.keyword});
     }
     scan.completed++;owner.add({workId:aid,videoId:cid,rows:selected});
     cron.log('[DanmuJumpScan]'+JSON.stringify({event:'segment',videoId:cid,index:index,total:(reply.elems||[]).length,candidates:selected.length,completed:scan.completed,totalSegments:scan.total}));
