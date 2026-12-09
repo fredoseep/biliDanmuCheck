@@ -91,9 +91,13 @@ public class DexKitHelper {
         long currentApkTime = apkFile.lastModified();
         long currentModuleTime = 0;
         try {
-            String modulePath = DexKitHelper.class.getProtectionDomain().getCodeSource().getLocation().getPath();
-            File moduleApk = new File(modulePath);
-            currentModuleTime = moduleApk.lastModified();
+            String modulePath = MainHook.MODULE_PATH;
+            if (modulePath != null && !modulePath.isEmpty()) {
+                File moduleApk = new File(modulePath);
+                currentModuleTime = moduleApk.lastModified();
+            } else {
+                Log.w(TAG, "Module path is empty; initZygote may not have run.");
+            }
         } catch (Exception e) {
             Log.d(TAG, "Failed to get module apk time:\n" + Log.getStackTraceString(e));
         }

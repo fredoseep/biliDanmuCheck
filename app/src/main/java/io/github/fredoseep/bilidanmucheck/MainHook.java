@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.WeakHashMap;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
@@ -23,7 +24,9 @@ import io.github.fredoseep.bilidanmucheck.chronos.DanmuJump;
 import io.github.fredoseep.bilidanmucheck.settings.FollowingTopLeftButton;
 import io.github.fredoseep.bilidanmucheck.sniffer.IgHttpEngineHook;
 
-public class MainHook implements IXposedHookLoadPackage {
+public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
+
+    public static volatile String MODULE_PATH;
 
     private static final String PACKAGE_NAME = "tv.danmaku.bili";
 
@@ -36,6 +39,11 @@ public class MainHook implements IXposedHookLoadPackage {
     private int dynamicTargetViewId = -1;
 
     private static final Map<String, Integer> titleIndexMapping = new HashMap<>();
+
+    @Override
+    public void initZygote(StartupParam startupParam) throws Throwable {
+        MODULE_PATH = startupParam.modulePath;
+    }
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
