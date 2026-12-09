@@ -43,16 +43,18 @@ import de.robv.android.xposed.XposedHelpers;
 
 /**
  * 端侧用户画像与会员意愿/流失预测被动追踪器（仅记录日志，不主动发起或修改预测）。
- * 覆盖三条链路：
- * 1. 大会员流失预测：OgvVipContractLostPredictTFClient（已开通大会员 -> 计算解约概率并上报）
- * 2. 番剧开通预测：OgvOpenMembershipPredictTFClient（非大会员 -> 计算开通意愿并上报）
- * 3. 网页大会员预测：VipOpenMembershipPredictTFClient（H5 JSB globalVip.mobilePredict -> 返回分档暗号）
+ * 覆盖四条链路：
+ * 1. 大会员签约流失预测：OgvVipContractLostPredictTFClient（vip-contract-model.tflite -> 计算解约概率并上报）
+ * 2. 实时行为流失预测：OgvVipCancelPredictTFClient（vip-model.tflite -> 监听实时埋点流计算流失概率）
+ * 3. 番剧开通预测：OgvOpenMembershipPredictTFClient（非大会员 -> 计算开通意愿并上报）
+ * 4. 网页大会员预测：VipOpenMembershipPredictTFClient（H5 JSB globalVip.mobilePredict -> 返回分档暗号）
  */
 public final class VipPredictTrace {
     private static final String TAG = "VipPredictTrace";
     private static final String VIP = "com.bilibili.tensorflow.model.mem.VipOpenMembershipPredictTFClient";
     private static final String OGV = "com.bilibili.tensorflow.model.mem.OgvOpenMembershipPredictTFClient";
     private static final String LOST = "com.bilibili.tensorflow.model.OgvVipContractLostPredictTFClient";
+    private static final String CANCEL = "com.bilibili.tensorflow.model.OgvVipCancelPredictTFClient";
     private static final String EXTRA = "VipPredictTrace.state";
     private static final long MAX_FILE_BYTES = 8L * 1024 * 1024;
 
@@ -96,13 +98,13 @@ public final class VipPredictTrace {
         watch(classLoader, "com.bilibili.tensorflow.jsb.TfLiteModelService", "execute", "JSB_EXECUTE");
         hookServiceConstructors(classLoader);
 
-        // 2. DexKit 解析到的业务目标（VIP / OGV / LOST / 模型加载 / 本地写入 / 远端API）
+        // 2. DexKit 解析到的业务目标（VIP / OGV / LOST / CANCEL / 模型加载 / 本地写入 / 远端API）
         installResolvedTargets(classLoader, helper);
 
         // 3. TFLite 原生推理入口（仅在活跃追踪链路中记录输入向量与输出概率）
         hookTFLiteInterpreter(classLoader);
 
-        // 4. 埋点上报（Neurons.trackT / Neurons.report，仅过滤三条预测链路的事件）
+        // 4. 埋点上报（Neurons.trackT / Neurons.report，仅过滤四条预测链路的事件）
         hookNeuronsTelemetry(classLoader);
 
         // 5. 业务日志与错误（KLog.i / KLog.e，仅过滤预测相关 tag）
@@ -112,15 +114,18 @@ public final class VipPredictTrace {
         String[] coroutines = {
                 LOST + "$startContractLostPredict$1",
                 LOST + "$collectLogDataAndPredict$2$1$1",
+                CANCEL + "$start$1",
                 OGV + "$startOpenMembershipPredict$1",
                 VIP + "$startOpenMembershipPredict$2",
                 VIP + "$prepareModelAndPredict$remoteVipData$1"
         };
         for (String name : coroutines) hookCoroutine(classLoader, name, "invokeSuspend");
 
-        // 7. FlowCollector 协程接收器追踪（emit，用于跨 StateFlow.collect 保持 Trace 上下文）
+        // 7. FlowCollector 协程接收器追踪（emit，用于跨 StateFlow/Flow 保持 Trace 上下文）
         String[] flowCollectors = {
                 LOST + "$collectLogDataAndPredict$2$1",
+                CANCEL + "$collectLogDataAndPredict$2",
+                CANCEL + "$collectLogDataAndPredict$2$a",
                 OGV + "$requestVipDataAndPredict$2"
         };
         for (String name : flowCollectors) hookCoroutine(classLoader, name, "emit");
@@ -204,6 +209,12 @@ public final class VipPredictTrace {
             }
             return "LOST_METHOD:" + name;
         }
+        if ("CANCEL_METHOD".equals(group)) {
+            if (params.length == 0 && method.getReturnType() == void.class) {
+                return "CANCEL_ENTRY";
+            }
+            return "CANCEL_METHOD:" + name;
+        }
         if ("LOCAL_EVENT_WRITE".equals(group)) {
             return "LOCAL_EVENT_WRITE";
         }
@@ -254,6 +265,11 @@ public final class VipPredictTrace {
                             || "CO:OgvVipContractLostPredictTFClient$collectLogDataAndPredict$2$1".equals(stage)
                             || "CO:OgvVipContractLostPredictTFClient$collectLogDataAndPredict$2$1$1".equals(stage)) {
                         if (t == null) t = new Trace("大会员流失预测");
+                    } else if ("CANCEL_ENTRY".equals(stage) || stage.startsWith("CANCEL_METHOD:")
+                            || "CO:OgvVipCancelPredictTFClient$start$1".equals(stage)
+                            || "CO:OgvVipCancelPredictTFClient$collectLogDataAndPredict$2".equals(stage)
+                            || "CO:OgvVipCancelPredictTFClient$collectLogDataAndPredict$2$a".equals(stage)) {
+                        if (t == null) t = new Trace("实时行为流失预测");
                     } else if ("OGV_ENTRY".equals(stage) || "OGV_GATE".equals(stage) || "OGV_INFERENCE".equals(stage)
                             || "OGV_REMOTE_PARSE".equals(stage) || "OGV_LOCAL_QUERY".equals(stage) || stage.startsWith("OGV_METHOD:")
                             || "CO:OgvOpenMembershipPredictTFClient$requestVipDataAndPredict$2".equals(stage)) {
@@ -295,7 +311,9 @@ public final class VipPredictTrace {
                         logFile(t, "执行网页预测", "callbackId=" + callback + " 入参=" + value(p.args[0]));
                         capturePage(bridge, t);
                     } else if ("LOST_ENTRY".equals(stage)) {
-                        logFile(t, "入口触发", "开始检查大会员续费/流失预测条件 (OgvVipContractLostPredictTFClient)");
+                        logFile(t, "入口触发", "开始检查大会员签约/流失预测条件 (OgvVipContractLostPredictTFClient)");
+                    } else if ("CANCEL_ENTRY".equals(stage)) {
+                        logFile(t, "入口触发", "启动实时行为序列流失预测监听 (OgvVipCancelPredictTFClient)");
                     } else if ("OGV_ENTRY".equals(stage)) {
                         logFile(t, "入口触发", "开始检查番剧开通预测条件 (OgvOpenMembershipPredictTFClient)");
                     } else if ("LOCAL_EVENT_WRITE".equals(stage)) {
@@ -323,6 +341,11 @@ public final class VipPredictTrace {
                             logFile(t, "流失模型推理开始", "orderType=" + orderType
                                     + " 特征维数=" + ((List<?>) list).size()
                                     + " 特征向量=" + value(list));
+                        }
+                    } else if ("CO:OgvVipCancelPredictTFClient$collectLogDataAndPredict$2$a".equals(stage)) {
+                        if (p.args != null && p.args.length > 0 && p.args[0] instanceof List) {
+                            List<?> steps = (List<?>) p.args[0];
+                            logFile(t, "实时行为推理开始", "事件序列长度=" + steps.size() + " steps=" + value(steps));
                         }
                     }
                 } catch (Throwable e) {
@@ -361,7 +384,9 @@ public final class VipPredictTrace {
                         logFile(s.trace, "远端特征编码完成", "维数=" + dim + " 编码结果=" + value(res));
                     } else if ("OGV_INFERENCE".equals(stage) || "VIP_INFERENCE".equals(stage)) {
                         logFile(s.trace, "模型推理结果", "预测概率=" + res + " 耗时=" + costMs + "ms");
-                    } else if (stage.startsWith("MODEL_METHOD:") || stage.startsWith("LOST_MODEL_METHOD:")) {
+                    } else if (stage.startsWith("MODEL_METHOD:")
+                            || stage.startsWith("LOST_MODEL_METHOD:")
+                            || stage.startsWith("CANCEL_MODEL_METHOD:")) {
                         Class<?> c = p.method.getDeclaringClass();
                         Object modelFile = findFirstFileField(c);
                         Object ver = field(c, "e");
@@ -384,7 +409,7 @@ public final class VipPredictTrace {
     }
 
     /**
-     * Hook TFLite Interpreter.run(Object, Object)，在活跃的 VIP/OGV/LOST 追踪上下文中捕获最终输入与输出概率。
+     * Hook TFLite Interpreter.run(Object, Object)，在活跃的 VIP/OGV/LOST/CANCEL 追踪上下文中捕获最终输入与输出概率。
      */
     private static void hookTFLiteInterpreter(ClassLoader loader) {
         try {
@@ -469,7 +494,7 @@ public final class VipPredictTrace {
     }
 
     /**
-     * Hook Neurons 埋点，仅捕获三条预测链路相关的上报事件。
+     * Hook Neurons 埋点，仅捕获四条预测链路相关的上报事件。
      */
     private static void hookNeuronsTelemetry(ClassLoader loader) {
         try {
@@ -506,6 +531,7 @@ public final class VipPredictTrace {
 
     private static boolean isPredictTelemetryEvent(String eventId) {
         return "ogv.contract_lose.predict".equals(eventId)
+                || "ogv.vip-lose.predict".equals(eventId)
                 || "ogv.open_membership.predict".equals(eventId)
                 || "vip.user_save.forecast.other".equals(eventId);
     }
@@ -667,6 +693,9 @@ public final class VipPredictTrace {
 
     private static boolean isPredictLogTag(String tag) {
         return tag.contains("OgvVipContractLostPredict")
+                || tag.contains("OgvVipPredict")
+                || tag.contains("TFVipModelLoader")
+                || tag.contains("TFVipContractModelLoader")
                 || tag.contains("OgvOpenMembershipPredictTFClient")
                 || tag.contains("VipOpenMembershipPredictTFClient")
                 || tag.contains("TfOpenMembershipLogDataCollectorAndReporter")

@@ -32,7 +32,6 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
 
     private static final String PACKAGE_NAME_ALIAS = "tv.danmaku.bilj";
     private static final String INTERNATIONAL_PACKAGE_NAME = "com.bilibili.app.in";
-    private static final boolean IS_DEBUG = true;
     private static final String TAG = "BiliDanmuCheck";
     public static boolean isInternational = false;
 
@@ -395,7 +394,7 @@ public class MainHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     }
 
     public static void log(String msg) {
-        if (IS_DEBUG) {
+        if (BuildConfig.DEBUG) {
             Log.d(TAG, msg);
         }
     }
